@@ -1,95 +1,93 @@
-# Introduction
+# AXI-Stream packet parser
 
-This project is a decode state machine module writing in Verilog. The module is designed to parse various data in TCP/UDP packets when transmitted over ethernet.
+A SystemVerilog block that reads Ethernet frames from a 32-bit AXI4-Stream and reports the
+Ethernet, VLAN, IPv4, TCP and UDP header fields of each one. It is verified with a UVM
+testbench and against packets built by [Scapy](https://scapy.net).
 
-For example,the TCP packets are contain a large amount of information when transmitted, such as MAC addresses, IP addresses, checksums, sequence numbers and acknowledgement numbers. These information will be converted into binary data for transmission. However,we cannot understand the meaning of these amount of binary digits. Therefore, this module implement a state machine to automatically separate these binary digits in every packet and store into registers. By observing the digits stored in the registers, the data and their meanings can be clearly understand.
+## The design
 
-#### module input
+`rtl/axis_packet_parser.sv`
 
-* tvalid
-* tready
-* clk
-* rst_n
-* data_in
+| Port | Meaning |
+|---|---|
+| `s_axis_*` | Incoming frames: `tdata[31:0]`, `tkeep`, `tvalid`, `tready`, `tlast` |
+| `hdr_valid`, `hdr_ready` | Handshake for the result |
+| `hdr` | One record per frame, defined in `rtl/packet_parser_pkg.sv` |
 
-#### module output
+- **Timing:** `hdr_valid` rises one clock cycle after the edge that accepts the last word.
+- **Throughput:** one word per cycle, with no gap needed between frames. The input stalls only
+  while a finished frame waits for `hdr_ready`.
+- **Header sizes:** every IPv4 header length (20 to 60 bytes) and TCP header length (20 to 60 bytes),
+  with or without one VLAN tag.
+- **Payload:** not copied. The record says where it starts (`payload_offset`) and how long it is
+  (`payload_len`). Ethernet padding is not counted.
 
-* nxt_state(current state)
-* reg_out(current data)
-* vhdr(version and HDR length)
-* tlength(total length)
-* id(identification)
-* offset(fragment offset)
-* ttl(time to live)
-* protocol
-* headerchecksum(header checksum)
-* sourceip(source address)
-* desip(destination address)
-* sourceport(source port)
-* desport(destination port)
-* UDP_length
-* UDP_checksum
-* TCP_seq(sequence number)
-* TCP_ack(acknowledgement)
-* flags(TCP flags)
-* window
-* TCP_checksum
-* pointer(urgent pointer)
-* is_udp
-* is_tcp
-* data(data in packet)
+### Input format
 
-The AXI Ethernet Subsystem IP in AC701 comprises of TX and RX ports. The TX port is responsible for transmitting data while the RX port is responsible for receiving data. By connecting the RX data, tready, and tvalid signals to module, the data will only be considered valid if both tready and tvalid are asserted simultaneously.
+- Byte 0 of the frame is `tdata[7:0]`.
+- Every word is full except the last, whose valid bytes are the lowest ones.
+- No preamble and no frame check sequence.
 
-<img src="pic\module.PNG" style="zoom:60%" />
+### Errors
 
+| Flag | Raised when |
+|---|---|
+| `truncated` | The frame ends before the data its headers promise |
+| `bad_ip_header` | Wrong version, header length below 20 bytes, or total length smaller than the header |
+| `bad_ip_checksum` | The IPv4 header checksum does not add up |
+| `bad_l4_header` | Impossible TCP header length or UDP length |
 
+Fields of a header that is absent or unusable are zero, and `has_vlan`, `has_ipv4`, `has_tcp`
+and `has_udp` say which ones are there.
 
-## Requirement
+### Not included
 
-The board and BSP used for this project is Xilinx's AC701
+- TCP and UDP checksums are reported but not checked.
+- IPv6, ARP and double VLAN tags are not decoded. The record still has the MAC addresses and EtherType.
+- Only the first fragment of a split IP packet holds the TCP or UDP header, so only that one reports it.
 
-software includes Vivado 2022.2, Petalinux 2022.2 and Vitis 2022.2. 
+## The testbench
 
-## Simulation
+| Test | What it checks |
+|---|---|
+| `parser_random_test` | 3,000 random frames, good and damaged, plus every header length combination. Fails unless every coverage bin is hit |
+| `parser_length_test` | 16 frame shapes, each cut off at every length from 0 bytes up |
+| `parser_vector_test` | 380 Scapy frames, compared with Scapy's own reading of them |
+| `parser_throughput_test` | Frames sent without gaps: the input must never stall |
+| `parser_backpressure_test` | Records are taken only 3% of the time |
+| `parser_reset_test` | 60 resets in the middle of frames |
+| `parser_long_test` | Jumbo frames, and frames longer than the 16-bit length counter |
 
-I feeding the module with real TCP packet data and simulating the tready and tvalid handshake process, and the module was functioning correctly.
+The scoreboard parses each frame again byte by byte and compares the whole record. Assertions in
+`tb/parser_if.sv` check that a waiting record never changes and that the input never stalls
+without a reason.
 
-<img src="pic\simulate.PNG" style="zoom:80%;" />
+## Running it
 
-After using Vivado to generate bitstream file and hardware platform, we can programmed it on AC701.
+**Verilator** (5.054 or newer, with the `z3` solver installed):
 
-*If generating a Linux system using Petalinux is not desired in the subsequent step, it is still feasible to configure the LWIP system through Vitis software, which is provided in project as well.*
+```bash
+git clone https://github.com/chipsalliance/uvm-verilator ../uvm-verilator
+make                                     # all tests; the first build takes a few minutes
+make run TEST=parser_random_test SEED=7  # one test
+```
 
-## Boot up
+**Questa** (not tried yet):
 
-The boot.mcs file which generated in Petalinux is provided, file can be programmed into flash by using Vivado software. Once the board is booted up, the "iperf3 -c" command can send TCP packets to the host computer.
+```bash
+make questa TEST=parser_random_test
+```
 
-<img src="pic\linux3.PNG" alt="linux3" style="zoom:80%;" />
+The design passes synthesis for Xilinx 7-series in Yosys (about 3,100 LUTs and 1,600 flip-flops).
+It has not been tried on a board, and no clock speed has been measured.
 
-*Before executing "iperf3" command, the IP address of the board must be setup by using the "ifconfig" command. In this case, the IP address has been set to 192.168.1.10.*
+## Files
 
-## Verification
-
-While using iperf to transmit packets, I verify the consistency of the data by opening both ILA and Wireshark. By comparing the wireshark data with the values in the registers, successful of the module's functionality can be confirmed.
-
-_In this case, the ILA trigger has been configuring the 'is_tcp/is_udp' port as 'R'._
-
-##### Example 1: UDP 
-
-<img src="pic\iperf_udp_wireshark.PNG" alt="iperf_udp_wireshark" style="zoom:55%;" />
-
-<img src="pic\iperf_wireshark_udp.PNG" alt="iperf_wireshark_udp" style="zoom:55%;" />
-
-##### Example 2 : TCP
-
-<img src="pic\iperf_tcp_wireshark.PNG" alt="iperf_tcp_wireshark" style="zoom:55%;" />
-
-<img src="pic\iperf_wireshark_tcp.PNG" alt="iperf_wireshark_tcp" style="zoom:55%;" />
-
- ## Reference
-
-- [pg138-axi-ethernet-en-us-7.2](https://docs.xilinx.com/v/u/7.0-English/pg138-axi-ethernet)
-
-- [ug1144-petalinux-tools-reference-guide-en-us-2022.2](https://docs.xilinx.com/r/en-US/ug1144-petalinux-tools-reference-guide)
-
+```
+rtl/packet_parser_pkg.sv    the record and its error flags
+rtl/axis_packet_parser.sv   the parser
+tb/parser_if.sv             signals and assertions
+tb/*.svh                    UVM classes
+tb/vectors.txt              Scapy frames with their expected fields
+tools/make_vectors.py       writes tb/vectors.txt
+```
